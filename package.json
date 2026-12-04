@@ -1,0 +1,12 @@
+{
+  "name": "video2splat",
+  "version": "1.0.0",
+  "description": "",
+  "license": "ISC",
+  "author": "",
+  "scripts": {
+    "dev": "bun --parallel dev:web dev:api",
+    "dev:web": "bun --filter ./web dev",
+    "dev:api": "uv run --directory ./api fastapi dev"
+  }
+}

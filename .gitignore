@@ -1,0 +1,18 @@
+# Runtime reconstruction data
+data/
+
+# Precompiled binaries & virtual environments
+api/bin/
+api/.venv/
+api/__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Frontend dependencies & build artifacts
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Local environment overrides
+.env
+.env.*
