@@ -26,6 +26,7 @@ from pipeline import (
     JobCancelledError,
     PipelineError,
     _kill_process_tree,
+    compute_capture_view,
     compute_overall_progress,
     run_brush_stage,
     run_colmap_stage,
@@ -121,6 +122,11 @@ class JobManager:
                             st.status = "failed"
                             st.message = "服务重启中断"
                     _atomic_write_json(meta_file, job.model_dump())
+
+                if job.result.capture_view is None:
+                    sparse_zero = job_dir / "dataset" / "sparse" / "0"
+                    if (sparse_zero / "images.bin").is_file():
+                        job.result.capture_view = compute_capture_view(sparse_zero)
 
                 self._jobs[job.id] = job
                 log_buf: deque[LogEntry] = deque(maxlen=MAX_LOGS_PER_JOB)

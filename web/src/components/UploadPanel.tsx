@@ -383,7 +383,7 @@ export function UploadPanel({
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-100 focus:border-indigo-500 focus:outline-none"
                 >
-                  <option value="auto">自动选择 (≤100帧全量匹配，推荐)</option>
+                  <option value="auto">自动选择 (序列引导匹配，视频最快，推荐)</option>
                   <option value="exhaustive">exhaustive (全量匹配，注册率最高)</option>
                   <option value="sequential">sequential (序列匹配，适合超百帧长视频)</option>
                 </select>
@@ -417,7 +417,7 @@ export function UploadPanel({
                   onChange={(e) =>
                     setParams((p) => ({
                       ...p,
-                      max_num_features: Number(e.target.value) || 8192,
+                      max_num_features: Number(e.target.value) || 12288,
                     }))
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-100 focus:border-indigo-500 focus:outline-none"
@@ -498,7 +498,7 @@ export function UploadPanel({
               </label>
 
               <label className="space-y-1 text-xs">
-                <span className="text-slate-400">密化同步间隔 (Refine Every)</span>
+                <span className="text-slate-400">密化同步间隔 (Refine Every，稀疏点自动加密)</span>
                 <input
                   type="number"
                   min={50}
@@ -508,7 +508,7 @@ export function UploadPanel({
                   onChange={(e) =>
                     setParams((p) => ({
                       ...p,
-                      refine_every: Number(e.target.value) || 200,
+                      refine_every: Number(e.target.value) || 150,
                     }))
                   }
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-100 focus:border-indigo-500 focus:outline-none"

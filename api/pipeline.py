@@ -1,8 +1,10 @@
 import concurrent.futures
 import json
+import math
 import os
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -19,7 +21,7 @@ from config import (
     get_brush_env,
     get_colmap_env,
 )
-from models import JobDetail, StageName
+from models import CaptureView, JobDetail, StageName
 
 STAGE_WEIGHTS: dict[StageName, float] = {
     "ffmpeg": 0.15,
@@ -81,6 +83,198 @@ def ensure_brush_sparse_layout(dataset_dir: Path) -> Path:
             if src.is_file():
                 shutil.move(str(src), str(dst))
     return target_dir
+
+
+def _qvec2rotmat(qvec: tuple[float, float, float, float]) -> list[list[float]]:
+    w, x, y, z = qvec
+    return [
+        [1.0 - 2.0 * y * y - 2.0 * z * z, 2.0 * x * y - 2.0 * w * z, 2.0 * x * z + 2.0 * w * y],
+        [2.0 * x * y + 2.0 * w * z, 1.0 - 2.0 * x * x - 2.0 * z * z, 2.0 * y * z - 2.0 * w * x],
+        [2.0 * x * z - 2.0 * w * y, 2.0 * y * z + 2.0 * w * x, 1.0 - 2.0 * x * x - 2.0 * y * y],
+    ]
+
+
+def _solve_linear3(mat_a: list[list[float]], vec_b: list[float]) -> list[float] | None:
+    aug = [mat_a[i][:] + [vec_b[i]] for i in range(3)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        if abs(aug[col][col]) < 1e-9:
+            return None
+        for r in range(col + 1, 3):
+            factor = aug[r][col] / aug[col][col]
+            for c in range(col, 4):
+                aug[r][c] -= factor * aug[col][c]
+    sol = [0.0, 0.0, 0.0]
+    for i in range(2, -1, -1):
+        sol[i] = (aug[i][3] - sum(aug[i][j] * sol[j] for j in range(i + 1, 3))) / aug[i][i]
+    return sol if all(math.isfinite(v) for v in sol) else None
+
+
+def _normalize3(vec: list[float], fallback: list[float]) -> list[float]:
+    norm = math.sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2])
+    if norm <= 1e-8 or not math.isfinite(norm):
+        return fallback[:]
+    return [vec[0] / norm, vec[1] / norm, vec[2] / norm]
+
+
+def _read_colmap_points3d_median(points_bin: Path) -> list[float] | None:
+    if not points_bin.is_file():
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    try:
+        with points_bin.open("rb") as f:
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                return None
+            count = struct.unpack("<Q", hdr)[0]
+            for _ in range(count):
+                rec = f.read(32)
+                if len(rec) < 32:
+                    break
+                _, x, y, z = struct.unpack("<Q3d", rec)
+                f.seek(11, 1)
+                tlen_raw = f.read(8)
+                if len(tlen_raw) < 8:
+                    break
+                tlen = struct.unpack("<Q", tlen_raw)[0]
+                f.seek(tlen * 8, 1)
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                    xs.append(x)
+                    ys.append(y)
+                    zs.append(z)
+    except OSError:
+        return None
+    if len(xs) < 10:
+        return None
+    return [statistics.median(xs), statistics.median(ys), statistics.median(zs)]
+
+
+def compute_capture_view(sparse_dir: Path) -> CaptureView | None:
+    """Compute subject center, upright vector, and opening viewpoint from COLMAP images.bin."""
+    images_bin = sparse_dir / "images.bin"
+    if not images_bin.is_file():
+        return None
+
+    cams: list[tuple[str, list[float], list[float], list[float]]] = []
+    try:
+        with images_bin.open("rb") as f:
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                return None
+            num_imgs = struct.unpack("<Q", hdr)[0]
+            for _ in range(num_imgs):
+                rec = f.read(64)
+                if len(rec) < 64:
+                    break
+                _img_id, qw, qx, qy, qz, tx, ty, tz, _cam_id = struct.unpack("<I7dI", rec)
+                name_bytes = bytearray()
+                while True:
+                    ch = f.read(1)
+                    if not ch or ch == b"\x00":
+                        break
+                    name_bytes.extend(ch)
+                npts_raw = f.read(8)
+                if len(npts_raw) < 8:
+                    break
+                npts = struct.unpack("<Q", npts_raw)[0]
+                f.seek(npts * 24, 1)
+
+                rot = _qvec2rotmat((qw, qx, qy, qz))
+                cam_c = [-(rot[0][j] * tx + rot[1][j] * ty + rot[2][j] * tz) for j in range(3)]
+                fwd = _normalize3([rot[2][0], rot[2][1], rot[2][2]], [0.0, 0.0, 1.0])
+                up = _normalize3([-rot[1][0], -rot[1][1], -rot[1][2]], [0.0, -1.0, 0.0])
+                if all(math.isfinite(v) for v in cam_c):
+                    cams.append((name_bytes.decode("utf-8", errors="replace"), cam_c, fwd, up))
+    except OSError:
+        return None
+
+    if len(cams) < 2:
+        return None
+
+    cams.sort(key=lambda item: item[0])
+    mean_up = _normalize3([sum(c[3][k] for c in cams) for k in range(3)], [0.0, -1.0, 0.0])
+
+    mat_a = [[0.0, 0.0, 0.0] for _ in range(3)]
+    vec_b = [0.0, 0.0, 0.0]
+    for _, cam_c, fwd, _ in cams:
+        for i in range(3):
+            for j in range(3):
+                proj = (1.0 if i == j else 0.0) - fwd[i] * fwd[j]
+                mat_a[i][j] += proj
+                vec_b[i] += proj * cam_c[j]
+    p_ray = _solve_linear3(mat_a, vec_b)
+
+    cam_centroid = [sum(c[1][k] for c in cams) / len(cams) for k in range(3)]
+    cam_spread = max(0.1, statistics.median(math.dist(c[1], cam_centroid) for c in cams))
+
+    def eval_center(cand: list[float]) -> tuple[float, float]:
+        dists = [math.dist(c[1], cand) for c in cams]
+        front = sum(
+            1
+            for _, cam_c, fwd, _ in cams
+            if sum((cand[k] - cam_c[k]) * fwd[k] for k in range(3)) > 0.0
+        ) / len(cams)
+        return statistics.median(dists), front
+
+    center: list[float] | None = None
+    med_dist = 0.0
+    front_ratio = 0.0
+    if p_ray is not None:
+        med_dist, front_ratio = eval_center(p_ray)
+        if front_ratio >= 0.60 and 0.05 < med_dist <= max(80.0, cam_spread * 25.0):
+            center = p_ray
+
+    if center is None:
+        pts_med = _read_colmap_points3d_median(sparse_dir / "points3D.bin")
+        if pts_med is not None:
+            center = pts_med
+        else:
+            mean_fwd = _normalize3([sum(c[2][k] for c in cams) for k in range(3)], [0.0, 0.0, 1.0])
+            step = max(1.0, cam_spread)
+            center = [cam_centroid[k] + mean_fwd[k] * step for k in range(3)]
+        med_dist, front_ratio = eval_center(center)
+
+    if med_dist <= 0.05:
+        med_dist = max(1.0, cam_spread * 1.5)
+
+    unit_dirs: list[tuple[tuple[str, list[float], list[float], list[float]], list[float], float]] = []
+    for cam in cams:
+        diff = [cam[1][k] - center[k] for k in range(3)]
+        dist = math.sqrt(diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+        if dist > 1e-6:
+            unit_dirs.append((cam, [diff[0] / dist, diff[1] / dist, diff[2] / dist], dist))
+
+    if unit_dirs:
+        mean_dir = [sum(item[1][k] for item in unit_dirs) / len(unit_dirs) for k in range(3)]
+        md_len = math.sqrt(sum(v * v for v in mean_dir))
+        if md_len >= 0.25:
+            target_dir = [v / md_len for v in mean_dir]
+            best_cam, best_dir, best_dist = max(
+                unit_dirs,
+                key=lambda item: sum(item[1][k] * target_dir[k] for k in range(3)),
+            )
+        else:
+            best_cam, best_dir, best_dist = unit_dirs[0]
+        del best_cam
+    else:
+        best_dir = _normalize3([-cams[0][2][k] for k in range(3)], [0.0, 0.0, 1.0])
+        best_dist = med_dist
+
+    view_dist = max(0.35, min(max(best_dist, med_dist * 0.75), med_dist * 1.15) * 1.05)
+    camera_pos = [center[k] + best_dir[k] * view_dist for k in range(3)]
+    radius = max(0.35, min(25.0, med_dist * 0.55))
+
+    return CaptureView(
+        center=[round(v, 4) for v in center],
+        camera_pos=[round(v, 4) for v in camera_pos],
+        up=[round(v, 4) for v in mean_up],
+        radius=round(radius, 4),
+        front_ratio=round(front_ratio, 4),
+        camera_count=len(cams),
+    )
 
 
 def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -245,18 +439,30 @@ def _probe_video(ffprobe_bin: Path, video_path: Path) -> tuple[float | None, int
 def _select_best_sparse_model(sparse_root: Path) -> Path | None:
     if not sparse_root.is_dir():
         return None
-    candidates: list[tuple[int, int, Path]] = []
+    candidates: list[tuple[int, int, int, Path]] = []
     for sub in sparse_root.iterdir():
         if not sub.is_dir():
             continue
         images_bin = sub / "images.bin"
         if images_bin.is_file():
             reg_count = read_colmap_bin_count(images_bin) or 0
-            candidates.append((reg_count, images_bin.stat().st_size, sub))
+            pts_count = read_colmap_bin_count(sub / "points3D.bin") or 0
+            candidates.append((reg_count, pts_count, images_bin.stat().st_size, sub))
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return candidates[0][2]
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return candidates[0][3]
+
+
+def _is_better_sparse_model(cand_reg: int, cand_pts: int, base_reg: int, base_pts: int) -> bool:
+    """Compare two sparse SfM reconstructions by registered image count and 3D point density."""
+    if base_reg <= 0 and cand_reg > 0:
+        return True
+    if cand_reg > base_reg and cand_pts >= int(base_pts * 0.85):
+        return True
+    if cand_reg >= int(base_reg * 0.95) and cand_pts > int(base_pts * 1.15):
+        return True
+    return False
 
 
 def resolve_max_image_size(
@@ -340,21 +546,21 @@ def resolve_target_frames(
         return requested
     if duration_sec is None or duration_sec <= 0:
         if total_steps <= 3500:
-            return 45
+            return 60
         if total_steps <= 5000:
-            return 55
+            return 80
         if total_steps <= 8000:
-            return 70
-        return 100
+            return 110
+        return 150
 
     if total_steps <= 3500:
-        fps, lo, hi = 3.0, 30, 80
+        fps, lo, hi = 4.0, 45, 100
     elif total_steps <= 5000:
-        fps, lo, hi = 3.5, 40, 120
+        fps, lo, hi = 5.0, 60, 150
     elif total_steps <= 8000:
-        fps, lo, hi = 4.5, 50, 180
+        fps, lo, hi = 6.0, 80, 220
     else:
-        fps, lo, hi = 5.5, 70, 300
+        fps, lo, hi = 7.0, 100, 350
     return max(lo, min(hi, int(round(duration_sec * fps))))
 
 
@@ -414,9 +620,10 @@ def run_ffmpeg_stage(
             else f"自动设置默认抽帧目标: {target_frames} 帧 ({job.params.total_steps} 步)",
         )
     use_sharp_filter = bool(job.params.sharp_filter and duration and duration >= 1.5)
-    sample_goal = min(target_frames * 2, 600) if use_sharp_filter else target_frames
+    sample_goal = min(target_frames * 2, 720) if use_sharp_filter else target_frames
     if duration and duration > 0.2:
-        extract_fps = max(0.2, min(30.0, sample_goal / duration))
+        max_fps = min(30.0, fps_src) if fps_src and fps_src > 1.0 else 30.0
+        extract_fps = max(0.2, min(max_fps, sample_goal / duration))
     else:
         extract_fps = 2.0
 
@@ -544,7 +751,7 @@ def run_colmap_stage(
     frame_count = max(job.result.frame_count, 1)
 
     # 1. Feature extraction (0 -> 28%)
-    update_stage("colmap", {"progress": 2.0, "message": "SIFT 特征提取 (CUDA)..."})
+    update_stage("colmap", {"progress": 2.0, "message": "DSP-SIFT 特征提取..."})
     feat_cmd = [
         str(colmap_bin),
         "feature_extractor",
@@ -560,6 +767,8 @@ def run_colmap_stage(
         "1",
         "--SiftExtraction.max_num_features",
         str(job.params.max_num_features),
+        "--SiftExtraction.domain_size_pooling",
+        "1",
     ]
     log_system("colmap", f"[1/4 特征提取] {' '.join(feat_cmd)}")
     feat_last = 2.0
@@ -592,7 +801,7 @@ def run_colmap_stage(
 
     # 2. Feature matching (28 -> 52%)
     if job.params.matcher == "auto":
-        matcher_cmd_name = "exhaustive_matcher" if frame_count <= 100 else "sequential_matcher"
+        matcher_cmd_name = "sequential_matcher"
     elif job.params.matcher == "exhaustive":
         matcher_cmd_name = "exhaustive_matcher"
     else:
@@ -606,11 +815,13 @@ def run_colmap_stage(
         str(db_path),
         "--FeatureMatching.use_gpu",
         "1",
+        "--FeatureMatching.guided_matching",
+        "1",
     ]
     if matcher_cmd_name == "sequential_matcher":
         match_cmd.extend([
             "--SequentialMatching.overlap",
-            "12",
+            "20",
             "--SequentialMatching.quadratic_overlap",
             "1",
         ])
@@ -665,6 +876,13 @@ def run_colmap_stage(
             "--output_path",
             str(out_dir),
         ]
+        if not is_global:
+            mapper_cmd.extend([
+                "--Mapper.max_num_models",
+                "2",
+                "--Mapper.init_num_trials",
+                "30",
+            ])
         log_system("colmap", f"[3/4 稀疏重建:{solver_name}] {' '.join(mapper_cmd)}")
         map_last = 54.0
 
@@ -720,21 +938,26 @@ def run_colmap_stage(
         rc_g = run_mapper("global_mapper", sparse_global)
         global_best = _select_best_sparse_model(sparse_global) if rc_g == 0 else None
         global_reg = (read_colmap_bin_count(global_best / "images.bin") or 0) if global_best else 0
+        global_pts = (read_colmap_bin_count(global_best / "points3D.bin") or 0) if global_best else 0
 
-        min_good_reg = max(6, int(frame_count * 0.35))
-        if global_best is not None and global_reg >= min_good_reg:
+        if global_best is not None and global_reg >= 6:
             best_sparse = global_best
         elif not is_cancelled():
             log_system(
                 "colmap",
-                f"global_mapper 仅注册 {global_reg}/{frame_count} 张图像，尝试增量式 mapper 对比择优...",
+                f"global_mapper 仅注册 {global_reg}/{frame_count} 张图像，启用增量式 mapper 兜底...",
             )
             sparse_inc = colmap_dir / "sparse_inc"
             rc_i = run_mapper("mapper", sparse_inc)
             inc_best = _select_best_sparse_model(sparse_inc) if rc_i == 0 else None
             inc_reg = (read_colmap_bin_count(inc_best / "images.bin") or 0) if inc_best else 0
-            if inc_best is not None and inc_reg >= global_reg:
+            inc_pts = (read_colmap_bin_count(inc_best / "points3D.bin") or 0) if inc_best else 0
+            if inc_best is not None and _is_better_sparse_model(inc_reg, inc_pts, global_reg, global_pts):
                 best_sparse = inc_best
+                log_system(
+                    "colmap",
+                    f"兜底切换至增量式 mapper ({inc_reg}/{frame_count} 视角, {inc_pts} 点)",
+                )
             else:
                 best_sparse = global_best
     else:
@@ -796,8 +1019,44 @@ def run_colmap_stage(
     if not (sparse_zero / "cameras.bin").is_file() or not (sparse_zero / "images.bin").is_file():
         raise PipelineError("未能在 dataset/sparse/0 中找到整理后的 COLMAP 模型文件。")
 
+    capture_view = compute_capture_view(sparse_zero)
+    job.result.capture_view = capture_view
+    if capture_view is not None:
+        log_system(
+            "colmap",
+            f"已基于 {capture_view.camera_count} 个相机位姿自动标定拍摄中心与水平面 (前向聚焦率 {capture_view.front_ratio * 100:.0f}%)",
+        )
+
     log_system("colmap", f"COLMAP 完成：数据集已就绪 ({dataset_dir})")
     return dataset_dir
+
+
+def resolve_brush_densification(
+    points3d_count: int | None,
+    total_steps: int,
+    requested_refine_every: int,
+    max_splats: int,
+) -> tuple[int, int, float, str]:
+    """Compute adaptive Brush growth parameters based on initial sparse 3D points and step budget."""
+    del max_splats  # reserved for future cap-aware tuning
+    growth_stop_iter = max(500, min(15000, int(total_steps * 0.75)))
+    pts = points3d_count or 0
+    if 0 < pts < 4000:
+        eff_refine = max(50, min(requested_refine_every, 100))
+        select_frac = 0.20 if total_steps <= 8000 else 0.15
+        reason = f"初始 3D 点偏少 ({pts} 点)，启用强自适应增密"
+    elif (0 < pts < 8000) or total_steps <= 5000:
+        eff_refine = max(50, min(requested_refine_every, 100 if total_steps <= 5000 else 150))
+        select_frac = 0.18 if total_steps <= 5000 else 0.15
+        reason = f"中低点数/短步数 ({pts or '?'} 点, {total_steps} 步)，启用加速增密"
+    else:
+        eff_refine = max(
+            50,
+            min(requested_refine_every, 150) if total_steps <= 8000 else requested_refine_every,
+        )
+        select_frac = 0.12 if total_steps <= 8000 else 0.10
+        reason = f"标准密化 ({pts or '?'} 初始点, {total_steps} 步)"
+    return growth_stop_iter, eff_refine, select_frac, reason
 
 
 def run_brush_stage(
@@ -821,7 +1080,12 @@ def run_brush_stage(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     total_steps = job.params.total_steps
-    growth_stop_iter = max(500, min(15000, int(total_steps * 0.6)))
+    growth_stop_iter, eff_refine_every, growth_select_fraction, densify_reason = resolve_brush_densification(
+        job.result.points3d_count,
+        total_steps,
+        job.params.refine_every,
+        job.params.max_splats,
+    )
     export_every = compute_export_every(total_steps)
     cmd = [
         str(brush_bin),
@@ -831,7 +1095,9 @@ def run_brush_stage(
         "--growth-stop-iter",
         str(growth_stop_iter),
         "--refine-every",
-        str(job.params.refine_every),
+        str(eff_refine_every),
+        "--growth-select-fraction",
+        f"{growth_select_fraction:.2f}",
         "--ssim-weight",
         str(job.params.ssim_weight),
         "--max-resolution",
@@ -847,6 +1113,10 @@ def run_brush_stage(
         "--export-every",
         str(export_every),
     ]
+    log_system(
+        "brush",
+        f"自适应增密策略: {densify_reason} → refine_every={eff_refine_every}, growth_select_fraction={growth_select_fraction:.2f}, growth_stop_iter={growth_stop_iter}",
+    )
     log_system("brush", f"执行 Brush 训练 (每 {export_every} 步导出渐进检查点): {' '.join(cmd)}")
     update_stage("brush", {"progress": 2.0, "message": f"初始化 Vulkan/GPU 并加载数据集 (0/{total_steps} 步)..."})
 

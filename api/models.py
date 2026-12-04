@@ -14,10 +14,10 @@ class PipelineParams(BaseModel):
     max_image_size: int = Field(default=0)
     matcher: MatcherType = "auto"
     mapper: MapperType = "global"
-    max_num_features: int = Field(default=8192, ge=1024, le=16384)
+    max_num_features: int = Field(default=12288, ge=1024, le=16384)
     sharp_filter: bool = True
     ssim_weight: float = Field(default=0.2, ge=0.0, le=1.0)
-    refine_every: int = Field(default=200, ge=50, le=1000)
+    refine_every: int = Field(default=150, ge=50, le=1000)
     total_steps: int = Field(default=7000, ge=1000, le=30000)
     max_splats: int = Field(default=1_000_000, ge=100_000, le=5_000_000)
     sh_degree: int = Field(default=3, ge=0, le=3)
@@ -56,12 +56,22 @@ class StageInfo(BaseModel):
     duration_sec: float | None = None
 
 
+class CaptureView(BaseModel):
+    center: list[float]
+    camera_pos: list[float]
+    up: list[float]
+    radius: float
+    front_ratio: float = 1.0
+    camera_count: int = 0
+
+
 class JobResult(BaseModel):
     frame_count: int = 0
     candidate_frames: int | None = None
     effective_max_image_size: int | None = None
     registered_images: int | None = None
     points3d_count: int | None = None
+    capture_view: CaptureView | None = None
     ply_available: bool = False
     ply_filename: str | None = None
     ply_size_bytes: int | None = None

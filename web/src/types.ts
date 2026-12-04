@@ -63,12 +63,22 @@ export interface StageInfo {
   duration_sec: number | null
 }
 
+export interface CaptureView {
+  center: [number, number, number]
+  camera_pos: [number, number, number]
+  up: [number, number, number]
+  radius: number
+  front_ratio: number
+  camera_count: number
+}
+
 export interface JobResult {
   frame_count: number
   candidate_frames: number | null
   effective_max_image_size: number | null
   registered_images: number | null
   points3d_count: number | null
+  capture_view?: CaptureView | null
   ply_available: boolean
   ply_filename: string | null
   ply_size_bytes: number | null
@@ -140,27 +150,27 @@ export function computeAutoTargetFrames(
   totalSteps: number,
 ): number {
   if (!durationSec || durationSec <= 0) {
-    if (totalSteps <= 3500) return 45
-    if (totalSteps <= 5000) return 55
-    if (totalSteps <= 8000) return 70
-    return 100
+    if (totalSteps <= 3500) return 60
+    if (totalSteps <= 5000) return 80
+    if (totalSteps <= 8000) return 110
+    return 150
   }
 
-  let fps = 4.5
-  let lo = 50
-  let hi = 180
+  let fps = 6.0
+  let lo = 80
+  let hi = 220
   if (totalSteps <= 3500) {
-    fps = 3.0
-    lo = 30
-    hi = 80
+    fps = 4.0
+    lo = 45
+    hi = 100
   } else if (totalSteps <= 5000) {
-    fps = 3.5
-    lo = 40
-    hi = 120
+    fps = 5.0
+    lo = 60
+    hi = 150
   } else if (totalSteps > 8000) {
-    fps = 5.5
-    lo = 70
-    hi = 300
+    fps = 7.0
+    lo = 100
+    hi = 350
   }
   return Math.max(lo, Math.min(hi, Math.round(durationSec * fps)))
 }
@@ -169,8 +179,8 @@ export const QUALITY_PRESETS: QualityPreset[] = [
   {
     key: 'turbo',
     name: '极速演示',
-    subtitle: '自动帧数 · 自动≤960px · 3,000 步 · SH=0 · 无SSIM',
-    eta: '约 15–30 秒',
+    subtitle: '自动密帧 · 自动≤960px · 3,000 步 · SH=0 · 无SSIM',
+    eta: '约 20–45 秒',
     params: {
       target_frames: 0,
       max_image_size: 0,
@@ -179,7 +189,7 @@ export const QUALITY_PRESETS: QualityPreset[] = [
       max_num_features: 8192,
       sharp_filter: true,
       ssim_weight: 0,
-      refine_every: 300,
+      refine_every: 100,
       total_steps: 3000,
       max_splats: 400_000,
       sh_degree: 0,
@@ -188,17 +198,17 @@ export const QUALITY_PRESETS: QualityPreset[] = [
   {
     key: 'fast',
     name: '快速预览',
-    subtitle: '自动帧数 · 自动≤1280px · 4,000 步 · SH=1',
-    eta: '约 30–60 秒',
+    subtitle: '自动密帧 · 自动≤1280px · 4,000 步 · SH=1',
+    eta: '约 45–90 秒',
     params: {
       target_frames: 0,
       max_image_size: 0,
       matcher: 'auto',
       mapper: 'global',
-      max_num_features: 8192,
+      max_num_features: 12288,
       sharp_filter: true,
       ssim_weight: 0.1,
-      refine_every: 250,
+      refine_every: 100,
       total_steps: 4000,
       max_splats: 600_000,
       sh_degree: 1,
@@ -207,17 +217,17 @@ export const QUALITY_PRESETS: QualityPreset[] = [
   {
     key: 'balanced',
     name: '标准均衡',
-    subtitle: '自动帧数 · 自动≤1280px · 7,000 步 · SH=3',
-    eta: '约 1–3 分钟',
+    subtitle: '自动密帧 · 自动≤1280px · 7,000 步 · SH=3',
+    eta: '约 1.5–3.5 分钟',
     params: {
       target_frames: 0,
       max_image_size: 0,
       matcher: 'auto',
       mapper: 'global',
-      max_num_features: 8192,
+      max_num_features: 12288,
       sharp_filter: true,
       ssim_weight: 0.2,
-      refine_every: 200,
+      refine_every: 150,
       total_steps: 7000,
       max_splats: 1_000_000,
       sh_degree: 3,
@@ -226,14 +236,14 @@ export const QUALITY_PRESETS: QualityPreset[] = [
   {
     key: 'high',
     name: '高质量',
-    subtitle: '自动帧数 · 自动≤1600px · 15,000 步 · SH=3',
+    subtitle: '自动密帧 · 自动≤1600px · 15,000 步 · SH=3',
     eta: '约 4–8 分钟',
     params: {
       target_frames: 0,
       max_image_size: 0,
       matcher: 'auto',
       mapper: 'global',
-      max_num_features: 8192,
+      max_num_features: 16384,
       sharp_filter: true,
       ssim_weight: 0.2,
       refine_every: 200,

@@ -313,6 +313,7 @@ export function App() {
                       activeJob.result.ply_version,
                     )}
                     sceneKey={activeJob.id}
+                    captureView={activeJob.result.capture_view ?? undefined}
                     downloadUrl={getPlyUrl(
                       activeJob.id,
                       true,
